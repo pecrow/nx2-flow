@@ -7,6 +7,19 @@
 > [!IMPORTANT]
 > **Use dumps of games you own, made by you.** No game, key or console file is part of this project, and none will be provided.
 
+## What is different in this fork
+
+- **Switch 1 (`0100...`) & hybrid "Switch 2 Edition" game support (`nnCompat`):** Runs Switch 1 titles and Switch 2 Edition games built on Switch 1 binaries that expect the Switch 1 `nvdrv` graphics service. Switch 2 has no `nvdrv` service and only loads Horizon's `nnCompat` translation layer (`nnCompatThin.nss`, `nnCompat.nss`, `opengl.nss`, `nnSdk.nss`) inside Switch 1 host processes—native Switch 2 (`0400...`) games do not include it.
+  - **Host matching rule:**
+    - **To run a Switch 1 / `nvdrv` build (`0100...`):** Hold **R** while starting an installed Switch 1 game—for example, launch over *Super Smash Bros. Ultimate* (a Switch 1 build) to play *Super Mario Bros. Wonder – Switch 2 Edition*, since both use `nvdrv` via `nnCompat`.
+    - **To run a native Switch 2-only build (`0400...`):** Hold **R** while starting an installed Switch 2 game (which provides Switch 2 RAM/GPU budgets and native `nvservices`).
+- **Requires patched `kaiHEN` for Switch 1 hosts:** Stock `kaiHEN` only intercepts R-launches on Switch 2 (`0400...`) titles. Starting homebrew over a Switch 1 (`0100...`) host requires a `kaiHEN` build with Switch 1 R-launch / auto-donor support (`switch1-auto-donor`).
+- **Extracted Switch 1 game folders (`exefs/` + `romfs/`) *(untested)*:** Loads unpacked, unencrypted **Switch 1 (`0100...`)** game directories straight from `/nx2-flow/games/<folder>/` without packing into a `.nup` file (labeled `Switch 1 (extracted)` in the shelf). *Note: This should work, but it has not been tested on hardware yet.*
+- **Memory & heap fixes:** Reports actual guest `Program` memory usage instead of a hardcoded 128 MB and clamps heap allocation on hosts with `0 MB` `SystemResourceSize`.
+
+> [!NOTE]
+> **Current status:** `Seedsow` recently caused a soft-brick on my system that required a reset, so I currently have no ability to test on hardware again. I will continue working on this repository once I get a *Civilization VII* game entry point.
+
 A launcher for Switch 2 games kept as **NUP files** on the card: a shelf of your games, in the manner of WiiFlow, and a loader
 that runs the one you pick straight from its NUP file. Nothing is built for each game on a computer.
 
