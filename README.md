@@ -22,7 +22,7 @@
 
 ### Installing this fork's files
 
-A pre-built bundle with this fork's `nx2-flow.nro`, `nx2-game.nro`, and the custom Switch 1-capable `kaiHEN` (`hen/main`) is included in [`releases/nx2-flow-switch1-bundle.zip`](releases/nx2-flow-switch1-bundle.zip).
+Download `nx2-flow-switch1-bundle.zip` from the [latest release](https://github.com/pecrow/nx2-flow/releases/latest) — it bundles this fork's `nx2-flow.nro`, `nx2-game.nro`, and the custom Switch 1-capable `kaiHEN` (`hen/main`).
 
 1. **Back up your current files first** before overwriting anything (for example, copy them to a backup folder or rename with `.bak`):
    - SD card NROs: `/switch/nx2-flow/nx2-flow.nro` and `/switch/nx2-flow/nx2-game.nro`
