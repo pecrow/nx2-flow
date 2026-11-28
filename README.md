@@ -20,6 +20,12 @@
 > [!NOTE]
 > **Current status:** `Seedsow` recently caused a soft-brick on my system that required a reset, so I currently have no ability to test on hardware again. I will continue working on this repository once I get a *Civilization VII* game entry point. Ideally, it would be awesome if these changes get ported upstream into the main [`nx2-flow`](https://github.com/Olmectron/nx2-flow) repository, though that will require more testing and a bit more work before it can happen.
 
+### What was tested & what we were working on before the reset
+
+- ***Super Mario Bros. Wonder – Nintendo Switch 2 Edition* (`010015100b514000`) — Confirmed playable:** Boots and runs cleanly in-game (`6,900+` rendered frames and working SD save-data writes) via Horizon's `nnCompat` runtime, `768 MB` pool sizing, worker `.tdata` seeding, and `GSV` worker TIPC `0x77`/`0x78` → `0x75`/`0x76` (`RegisterMemory`/`UnregisterMemory`) translation.
+- ***Pokémon Legends: Z-A* (`0100f43008c44000`) — In progress (fix built in `0.1.6-compat73`, awaiting test):** Reached the splash screen and full NVN/GPU setup after overriding `__cxa_thread_atexit`, then stalled on a worker-thread `tpidr_el0` collision (`main`'s `TLS_LE` guard at `[tp + 0xb0]` overlapping the game's `8 KB`-aligned `.bss` thread slot state at `+0xb0`). `0.1.6-compat73` shifts worker `tp` by `+0x400` inside the same `8 KB` page so `IsCurrentThread` stays intact while `.tdata`/`.tbss` no longer collide—ready for hardware testing once homebrew access returns.
+- **Extracted Switch 1 game folders (`exefs/` + `romfs/`, e.g. *Super Mario Galaxy* `010099C022B96000`) — Built, awaiting test:** Added extracted folder discovery, icon/NACP/NPDM parsing, `"Switch 1 (extracted)"` shelf tags, accidental-delete protection, and direct SD `exefs/` + virtual `romfs/` loading across `nx2-flow.nro` and `nx2-game.nro` right before the console reset.
+
 ### Installing this fork's files
 
 Download `nx2-flow-switch1-bundle.zip` from the [latest release](https://github.com/pecrow/nx2-flow/releases/latest) — it bundles this fork's `nx2-flow.nro`, `nx2-game.nro`, and the custom Switch 1-capable `kaiHEN` (`hen/main`).
