@@ -18,7 +18,25 @@
 - **Memory & heap fixes:** Reports actual guest `Program` memory usage instead of a hardcoded 128 MB and clamps heap allocation on hosts with `0 MB` `SystemResourceSize`.
 
 > [!NOTE]
-> **Current status:** `Seedsow` recently caused a soft-brick on my system that required a reset, so I currently have no ability to test on hardware again. I will continue working on this repository once I get a *Civilization VII* game entry point.
+> **Current status:** `Seedsow` recently caused a soft-brick on my system that required a reset, so I currently have no ability to test on hardware again. I will continue working on this repository once I get a *Civilization VII* game entry point. Ideally, it would be awesome if these changes get ported upstream into the main [`nx2-flow`](https://github.com/Olmectron/nx2-flow) repository, though that will require more testing and a bit more work before it can happen.
+
+### Installing this fork's files
+
+A pre-built bundle with this fork's `nx2-flow.nro`, `nx2-game.nro`, and the custom Switch 1-capable `kaiHEN` (`hen/main`) is included in [`releases/nx2-flow-switch1-bundle.zip`](releases/nx2-flow-switch1-bundle.zip).
+
+1. **Back up your current files first** before overwriting anything (for example, copy them to a backup folder or rename with `.bak`):
+   - SD card NROs: `/switch/nx2-flow/nx2-flow.nro` and `/switch/nx2-flow/nx2-game.nro`
+   - SD card `kaiHEN`: `/kaihen/bin/hen/main` (and `/kaihen/bin/hen/exefs.nsp`, if present)
+   - Launcher folder on PC/phone (if your launcher deploys `kaiHEN` on boot): `kaihen/hen/main`
+2. **Replace both NROs on your SD card (`/switch/nx2-flow/`):**
+   - Copy `sdcard/switch/nx2-flow/nx2-flow.nro` → `/switch/nx2-flow/nx2-flow.nro`
+   - Copy `sdcard/switch/nx2-flow/nx2-game.nro` → `/switch/nx2-flow/nx2-game.nro`
+3. **Replace `kaiHEN` (`hen/main`):**
+   - **In your launcher's `kaiHEN` folder (recommended if your launcher stages `kaiHEN`):** Copy `kaihen/hen/main` from the ZIP to `kaihen/hen/main` inside your launcher's `kaihen/` directory so it stages the patched binary instead of overwriting it.
+   - **Directly on the SD card:** Copy `kaihen/hen/main` from the ZIP to `/kaihen/bin/hen/main` on the SD card (if `/kaihen/bin/hen/exefs.nsp` exists, rename/back it up so `kaiHEN` rebuilds it from the new `main` on next boot).
+4. **Boot and arm a Switch 1 host:** Hold **R** while launching an installed Switch 1 (`0100...`) game. On the very first R-launch, `kaiHEN` starts the game normally while building its Switch 1 donor (`/kaihen/bin/s1/default.nsp`); holding **R** on the second launch onward opens the homebrew menu.
+
+---
 
 A launcher for Switch 2 games kept as **NUP files** on the card: a shelf of your games, in the manner of WiiFlow, and a loader
 that runs the one you pick straight from its NUP file. Nothing is built for each game on a computer.
