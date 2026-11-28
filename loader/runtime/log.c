@@ -249,14 +249,17 @@ void nx2_log_start(void) {
 #endif
     FILE *left = fopen(NX2_F("running"), "rb");
     const char *before = NULL;  // (what is said of the run before, in this run's log)
+#ifdef __SWITCH2__
+    static char record[1536];
+    record[0] = 0;
+#endif
     if (left) {  // the run before ended with no word
         long long began = 0;
         if (fscanf(left, "%lld", &began) != 1) began = 0;
         fclose(left);
 #ifdef __SWITCH2__
-        char record[160] = "";
         struct stat st;
-        const s64 ended = began && !stat(NX2_F("log.txt"), &st) && st.st_mtime > began ? (s64)st.st_mtime : 0;
+        const s64 ended = began && !stat(NX2_F("log.txt"), &st) && st.st_mtime >= began ? (s64)st.st_mtime : 0;
         int nx2_erpt_last(char *to, size_t size, s64 from, s64 to_time);
         const int fault = began ? nx2_erpt_last(record, sizeof record, began, ended) : -1;
         if (fault > 0) {
@@ -283,10 +286,21 @@ void nx2_log_start(void) {
     }
     if (R_SUCCEEDED(threadCreate(&writer, writer_main, NULL, NULL, 0x10000, 0x2C, -2))) threadStart(&writer);
     if (before) nx2_log("%s", before);
+#ifdef __SWITCH2__
+    if (left && record[0]) {
+        size_t len = 0;
+        while (record[len]) len++;
+        for (size_t off = 0; off < len; off += 240)
+            nx2_log("[erpt] %s\n", record + off);
+    }
+#endif
 }
 
 // The program goes back to where it was started from (main's return): its run ended well.
 void nx2_log_end(void) {
+#if defined(NX2_LOADER) && defined(__SWITCH2__) && defined(NX2_NVDRV_BROKER)
+    nx2_sm_broker_close();
+#endif
     flush();
     remove(NX2_F("running"));
 }

@@ -6,15 +6,21 @@
 #include <switch.h>
 
 #include "nx2.h"
+#include "program_memory.h"
+#include "sm_broker.h"
 
 static u8 *heap_base;
-static u64 heap_max, heap_now;
+static u64 heap_max, heap_now, phys_mapped;
 void nx2_heap_set(void *base, u64 size) { heap_base = base, heap_max = size; }
 // A Switch 2 game's (main.c): no block is set aside. The kernel's heap is the host's part alone, `host` bytes from `base`, and the
 // game's SetHeapSize makes it larger by what the game asks: the game's heap is what comes after the host's part. `most` is what
 // the game is told it has, and the most it may ask as a heap.
 static u64 live_base, live_host;
 void nx2_heap_live(u64 base, u64 host, u64 most) { live_base = base, live_host = host, heap_max = most; }
+void nx2_live_heap_state(u64 *out_base, u64 *out_size) {
+    if (out_base) *out_base = live_base ? live_base + live_host : (u64)heap_base;
+    if (out_size) *out_size = heap_now;
+}
 
 static u32 counts[0xC0];
 
@@ -173,13 +179,40 @@ static u32 short_result(const u8 *m) {
 // A service the console won't give this program. Which services a program may open is set by its own description (main.npdm), and
 // a port is, to the console, the title it was started over: a game that opens a service that title may not is refused it ("not
 // allowed", 0x1015), and its SDK ends the program on that (a game ended so at its start under one title and runs under another;
-// reports, 2026-11-25). Nothing here can give the service: it is said, and kept for the report.
+// reports, 2026-11-25). A denied nvdrv lookup may use HEN's broker; other refusals are kept for the report.
 static char refused_service[9];
 static u32 answer_handle(const u8 *m) {
     if (!(rd32(m + 4) >> 31)) return 0;
     const u32 d = rd32(m + 8), count = (d >> 1 & 15) + (d >> 5 & 15);
     return count ? rd32(m + 12 + ((d & 1) ? 8 : 0)) : 0;
 }
+#if defined(NX2_LOADER) && defined(__SWITCH2__) && defined(NX2_NVDRV_BROKER)
+static u32 nvdrv_from_broker(u8 *m, int cmif) {
+    if (!nx2_sm_broker) {
+        nx2_log("[broker] nvdrv retry unavailable: no kaiHEN service-manager session\n");
+        return 0;
+    }
+    u8 refused[0x100];
+    for (u32 k = 0; k < 0x100; k++) refused[k] = m[k];
+    static u32 lock;
+    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) svcSleepThread(0);
+    // Never register or detach a client on HEN's already initialized SM session.
+    nx2_sm_broker_request(m);
+    const u32 rc = svcSendSyncRequest(nx2_sm_broker);
+    const u8 *reply = rc ? NULL : payload(m, "SFCO");
+    const u32 result = reply ? rd32(reply + 8) : ~0u, handle = rc ? 0 : answer_handle(m);
+    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    if (!rc && !result && handle) {
+        nx2_sm_service_reply(m, handle, cmif);
+        nx2_log("[broker] nvdrv opened through kaiHEN (handle %x), after the host refused it\n", (u64)handle);
+        return handle;
+    }
+    if (handle) svcCloseHandle(handle);
+    nx2_log("[broker] nvdrv retry failed: kernel %x, result %x, handle %x; the original permission denial is kept\n", (u64)rc, (u64)result, (u64)handle);
+    for (u32 k = 0; k < 0x100; k++) m[k] = refused[k];
+    return 0;
+}
+#endif
 
 static u32 held[16], held_count;  // the threads made and not to be started (<folder>/hold)
 // (the game's own callers at a system call: its frames, from the frame pointer it came in with. The port's stack at a system call
@@ -205,12 +238,50 @@ static void game_callers_said(const u64 *r) {
 // of the system's (2128-0007; logs, 2026-11-22). So the SDK shares the host's: its messages to the session it opened go to the
 // host's instead, and the two steps that can't be repeated there are answered here: making the session a domain (it is one), and
 // the registration (the host's proxy object is handed over). Everything else is the system's own answer.
-static u32 applet_sdk, applet_host, applet_proxy;
+static u32 applet_sdks[16], applet_sdk_count, applet_real2, applet_host, applet_proxy;
 #define APPLET_ROOT 1u  // the session's own object, as the SDK is told
 static u32 applet_receive;  // the message being sent asks for the system's next message to the program
 static u32 applet_state, applet_event;  // ICommonStateGetter's object, and the handle of its event (a message is waiting)
 static u32 applet_asked;                // the object the request being sent asks command 0 of
 static int applet_message = 1;          // the first message is still to be given (below)
+#ifdef NX2_LOADER
+static u32 gsv_main_h, gsv_worker_h;
+static u32 gsv_slot_events[64];
+static u64 gsv_slot_owner_tls[64];
+static volatile u64 gsv_slot_signaled;
+
+static int is_nncompat_mod(const char *s) {
+    static const char k[] = "nnCompat";
+    if (!s) return 0;
+    for (u32 i = 0; i < sizeof k; i++)
+        if (s[i] != k[i]) return 0;
+    return 1;
+}
+
+static u32 tipc_reply_handle_and_result(const u8 *m, u32 *out_res) {
+    const u32 w0 = rd32(m), w1 = rd32(m + 4);
+    const u32 nbuf = (w0 >> 16) & 0xfu;
+    if (!(w1 & 0x80000000u)) {
+        const u32 doff = 8u + 8u * nbuf;
+        if (out_res) *out_res = doff + 4u <= 0x100u ? rd32(m + doff) : 0xdead;
+        return 0;
+    }
+    const u32 spec = rd32(m + 8);
+    const u32 nh = ((spec >> 1) & 0xfu) + ((spec >> 5) & 0xfu);
+    const u32 hoff = (spec & 1u) ? 20u : 12u;
+    const u32 doff = hoff + 4u * nh + 8u * nbuf;
+    const u32 res = doff + 4u <= 0x100u ? rd32(m + doff) : 0xdead;
+    if (out_res) *out_res = res;
+    return (!res && nh >= 1 && hoff + 4u <= 0x100u) ? rd32(m + hoff) : 0;
+}
+#endif
+
+static int is_applet_sdk(u32 h) {
+    if (!h) return 0;
+    for (u32 i = 0; i < applet_sdk_count; i++)
+        if (applet_sdks[i] == h) return 1;
+    return 0;
+}
 
 // the answer to a request sent on: which object is the state getter, and which handle its event
 static void applet_answered(const u8 *m, u32 handle) {
@@ -224,12 +295,13 @@ static void applet_answered(const u8 *m, u32 handle) {
 }
 
 static void applet_named(u32 sdk_handle) {
-    if (nx2_ownapplet) return;  // (the SDK's session is its own)
+    if (nx2_ownapplet || applet_sdk_count >= 16) return;  // (the SDK's session is its own)
     Service *p = appletGetServiceSession_Proxy();
     if (!serviceIsActive(p) || !p->object_id) return;
-    applet_host = p->session, applet_proxy = p->object_id, applet_sdk = sdk_handle;
-    nx2_log("[applet] the SDK's applet session (%x) goes to the host library's (%x, proxy object %u)\n", (u64)sdk_handle, (u64)applet_host,
-            (u64)applet_proxy);
+    applet_host = p->session, applet_proxy = p->object_id;
+    if (!is_applet_sdk(sdk_handle)) applet_sdks[applet_sdk_count++] = sdk_handle;
+    nx2_log("[applet] the SDK's applet session (%x, #%u) goes to the host library's (%x, proxy object %u)\n",
+            (u64)sdk_handle, (u64)applet_sdk_count, (u64)applet_host, (u64)applet_proxy);
 }
 // (for a game whose start ends at the applet session with no word: a message's first bytes, and who sent it, a few frames up)
 static void bytes_said(const char *what, const u8 *m) {
@@ -256,9 +328,22 @@ static void callers_said(void) {
         fp = (const u64 *)fp[0];
     }
 }
-// 1: answered here. 0: to be sent, to *h
+// 1: answered here (r[0]=0). 2: session closed here (r[0]=0xF601). 0: to be sent, to *h
 static int applet_ipc(u8 *m, u32 *h, u32 type, u32 cmd) {
+    if (type == 2) {  // session closed by a secondary caller: keep the host library's real session alive
+        for (u32 k = 0; k < 0x100; k++) m[k] = 0;
+        return 2;
+    }
     *h = applet_host;
+    if (type >= 16) {  // TIPC on virtualized session: forward to real slot #2 if open, else answer ok
+        if (applet_real2) {
+            *h = applet_real2;
+            return 0;
+        }
+        for (u32 k = 0; k < 0x100; k++) m[k] = 0;
+        m[4] = 1;
+        return 1;
+    }
     if (type == 5 || type == 7) {  // a control message
         if (cmd != 0) return 0;
         for (u32 k = 0; k < 0x100; k++) m[k] = 0;  // ConvertCurrentObjectToDomain: done already; the object's id
@@ -287,7 +372,7 @@ static int applet_ipc(u8 *m, u32 *h, u32 type, u32 cmd) {
     }
     // (A Switch 2 game's SDK registers with command 10, the process's number and handle and eight bytes more: sent on to the
     // system it was never answered, and the console stayed black until restarted, 2026-11-24. It is the same registration.)
-    if (kind == 1 && object == APPLET_ROOT && (cmd == 0 || cmd == 10)) {  // OpenApplicationProxy
+    if (kind == 1 && object == APPLET_ROOT && (cmd == 0 || cmd == 10 || cmd == 200 || cmd == 201)) {  // OpenApplicationProxy / OpenLibraryAppletProxy
         nx2_log("[applet] the SDK's registration as an application (command %u): given the host library's\n", (u64)cmd);
         nx2_ipc_answer(m, 0, NULL, 0, applet_proxy);
         return 1;
@@ -511,8 +596,8 @@ static int family_given(u8 *m, const u8 *asked, u32 sm, const char *name) {
 static void send_sync(u64 *r, const char *module, u64 off, int log) {
     u8 *m = tls();
     u32 h = (u32)r[0];
-    const u8 *q = payload(m, "SFCI");
     const u32 type = rd32(m) & 0xFFFF;
+    const u8 *q = type < 16 ? payload(m, "SFCI") : NULL;
     u32 cmd = q ? rd32(q + 8) : ~0u;
     char text[9] = {0};
     for (u32 k = 0; q && k < 8; k++) text[k] = (q[16 + k] >= 0x20 && q[16 + k] < 0x7F) ? (char)q[16 + k] : 0;
@@ -530,11 +615,162 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
     // as one, every service a game (SDK 16.2) opened was taken for sm: itself, the file system
     // service among them: its files and saved data were then the system's, of the program this was started over (log, 2026-11-22).
     const int tipc = is_sm && !q && type == 17;
+#if defined(NX2_LOADER) && defined(__SWITCH2__)
+    if (!is_sm && !STOOD_HANDLE(h) && !q && type >= 16 && nx2_compat_active()) {
+        const u64 hdr = *(const u64 *)m;
+        if (hdr == 0x1bull && is_nncompat_mod(module)) {
+            gsv_main_h = h;
+            const u32 rc = svcSendSyncRequest(h);
+            u32 res = 0xdead;
+            tipc_reply_handle_and_result(m, &res);
+            nx2_log("[gsv] GetSlotRange(main=%x) -> rc=%x, res=%x, range=[%u..%u]\n",
+                    (u64)h, (u64)rc, (u64)res, (u64)rd32(m + 12), (u64)rd32(m + 16));
+            r[0] = rc;
+            return;
+        }
+        if (hdr == 0x10000001cull && (h == gsv_main_h || is_nncompat_mod(module))) {
+            const u32 slot = rd32(m + 8);
+            const u32 rc = svcSendSyncRequest(h);
+            u32 res = 0xdead;
+            const u32 ev_h = rc ? 0 : tipc_reply_handle_and_result(m, &res);
+            if (ev_h && slot < 64) gsv_slot_events[slot] = ev_h;
+            static u32 ev_said;
+            if (rc || res || __atomic_add_fetch(&ev_said, 1, __ATOMIC_RELAXED) <= 16)
+                nx2_log("[gsv] CreateSlotEvent(main=%x, slot=%u) -> rc=%x, res=%x, ev=%x\n",
+                        (u64)h, (u64)slot, (u64)rc, (u64)res, (u64)ev_h);
+            r[0] = rc;
+            return;
+        }
+        if (hdr == 0x26ull && (h == gsv_main_h || is_nncompat_mod(module))) {
+            const u32 rc = svcSendSyncRequest(h);
+            u32 res = 0xdead;
+            const u32 wh = rc ? 0 : tipc_reply_handle_and_result(m, &res);
+            if (wh) gsv_worker_h = wh;
+            nx2_log("[gsv] OpenWorker(main=%x) -> rc=%x, res=%x, worker=%x\n",
+                    (u64)h, (u64)rc, (u64)res, (u64)wh);
+            r[0] = rc;
+            return;
+        }
+        if (hdr == 0x600000077ull && (h == gsv_worker_h || is_nncompat_mod(module))) {
+            const u64 start = *(const u64 *)(m + 8);
+            const u64 end = *(const u64 *)(m + 16);
+            const u8 client = (u8)rd32(m + 24);
+            const u32 slot = rd32(m + 28);
+            *(u64 *)(m + 0) = 0x600000075ull;
+            put32(m + 24, 0);
+            put32(m + 28, client);
+            const u32 rc = svcSendSyncRequest(h);
+            u32 res = 0xdead, range_id = 0;
+            if (!rc) {
+                res = rd32(m + 8);
+                range_id = rd32(m + 12);
+                const u32 rwords = nx2_compat_tipc77_reply_words();
+                *(u64 *)(m + 0) = ((u64)rwords << 32) | 0x77ull;
+                if (!res && slot < 64) {
+                    gsv_slot_owner_tls[slot] = (u64)m;
+                    __atomic_or_fetch(&gsv_slot_signaled, 1ull << slot, __ATOMIC_RELEASE);
+                }
+            }
+            static u32 reg_said;
+            if (rc || res || __atomic_add_fetch(&reg_said, 1, __ATOMIC_RELAXED) <= 24)
+                nx2_log("[gsv] 0x77->0x75 (worker=%x, %p..%p, c=%u, slot=%u) -> rc=%x, res=%x, id=%x\n",
+                        (u64)h, start, end, (u64)client, (u64)slot, (u64)rc, (u64)res, (u64)range_id);
+            r[0] = rc;
+            return;
+        }
+        if (hdr == 0x200000078ull && (h == gsv_worker_h || is_nncompat_mod(module))) {
+            const u32 range_id = rd32(m + 8);
+            const u32 slot = rd32(m + 12);
+            if (slot < 64)
+                __atomic_and_fetch(&gsv_slot_signaled, ~(1ull << slot), __ATOMIC_ACQ_REL);
+            static const u64 tries[3] = {0x200000076ull, 0x100000076ull, 0x200000076ull};
+            static u32 best_try;
+            static int is_sync;
+            u32 rc = 0, res = 0xdead, used_try = best_try;
+            for (u32 step = 0; step < 3; step++) {
+                const u32 t = (best_try + step) % 3u;
+                *(u64 *)(m + 0) = tries[t];
+                put32(m + 8, range_id);
+                put32(m + 12, t == 0 ? slot : 0);
+                rc = svcSendSyncRequest(h);
+                res = rc ? 0xdead : rd32(m + 8);
+                used_try = t;
+                if (!rc && !res) {
+                    best_try = t;
+                    break;
+                }
+            }
+            u32 ev_rc = 0xffff;
+            if (!rc && !res) {
+                const u64 rwords = (*(const u64 *)m >> 32) ? (*(const u64 *)m >> 32) : 1ull;
+                *(u64 *)(m + 0) = (rwords << 32) | 0x78ull;
+                if (slot < 64) {
+                    const Handle ev_h = gsv_slot_events[slot];
+                    if (ev_h && used_try == 0 && !is_sync) {
+                        s32 tmp_idx = -1;
+                        ev_rc = svcWaitSynchronization(&tmp_idx, &ev_h, 1, 5000000ull);
+                        if (ev_rc == 0xea01u) is_sync = 1;
+                    }
+                    gsv_slot_owner_tls[slot] = (u64)m;
+                    __atomic_or_fetch(&gsv_slot_signaled, 1ull << slot, __ATOMIC_RELEASE);
+                }
+            }
+            static u32 unreg_said;
+            if (rc || res || __atomic_add_fetch(&unreg_said, 1, __ATOMIC_RELAXED) <= 24)
+                nx2_log("[gsv] 0x78->0x76 try=%u (worker=%x, id=%x, slot=%u) -> rc=%x, res=%x, ev_rc=%x\n",
+                        (u64)used_try, (u64)h, (u64)range_id, (u64)slot, (u64)rc, (u64)res, (u64)ev_rc);
+            r[0] = rc;
+            return;
+        }
+        if ((gsv_main_h && h == gsv_main_h) || (gsv_worker_h && h == gsv_worker_h)) {
+            u64 clear_mask = 0;
+            u32 clear_slot = 64;
+            if (hdr == 0x100000025ull) clear_slot = rd32(m + 8);
+            else if (hdr == 0x200000076ull) clear_slot = rd32(m + 12);
+            else if (hdr == 0x1000000e3ull) clear_slot = rd32(m + 68);
+            else if (hdr == 0x9000000e4ull) clear_slot = rd32(m + 40);
+            else if (hdr == 0x7000000e5ull) clear_slot = rd32(m + 32);
+            if (clear_slot < 64) clear_mask |= 1ull << clear_slot;
+            const u64 cur_sig = __atomic_load_n(&gsv_slot_signaled, __ATOMIC_ACQUIRE);
+            if (cur_sig) {
+                for (u32 s = 0; s < 64; s++)
+                    if ((cur_sig & (1ull << s)) && gsv_slot_owner_tls[s] == (u64)m)
+                        clear_mask |= 1ull << s;
+            }
+            if (clear_mask)
+                __atomic_and_fetch(&gsv_slot_signaled, ~clear_mask, __ATOMIC_ACQ_REL);
+            const u32 req_w0 = rd32(m + 8), req_w1 = rd32(m + 12);
+            const u32 rc = svcSendSyncRequest(h);
+            u32 res = 0xdead;
+            if (!rc) tipc_reply_handle_and_result(m, &res);
+            static u32 gsv_said;
+            if (rc || res || __atomic_add_fetch(&gsv_said, 1, __ATOMIC_RELAXED) <= 16)
+                nx2_log("[gsv] %s (%x) hdr=%p (%x, %x) -> rc=%x, res=%x, from %s+%x\n",
+                        h == gsv_worker_h ? "worker" : "main", (u64)h, hdr, (u64)req_w0, (u64)req_w1,
+                        (u64)rc, (u64)res, module, off);
+            r[0] = rc;
+            return;
+        }
+    }
+#endif
 #ifdef NX2_GAME_MB
     // (A Switch 2 SDK's messages in the shorter form to anything but sm:, its graphics driver's by the hundred for each picture:
     // none is this port's to answer or to learn a session from. Sent as they are.)
-    if (!is_sm && !q && type >= 16 && !log) {
+    if (!is_sm && !STOOD_HANDLE(h) && (!applet_real2 || h != applet_real2) && !q && type >= 16 && !log) {
+#if defined(NX2_LOADER) && defined(__SWITCH2__)
+        const u64 thdr = *(const u64 *)m;
+        const u32 tw0 = rd32(m + 8), tw1 = rd32(m + 12);
+        const u32 trc = svcSendSyncRequest(h);
+        u32 tres = 0;
+        if (!trc) tipc_reply_handle_and_result(m, &tres);
+        static u32 terr_said;
+        if ((trc || tres) && __atomic_add_fetch(&terr_said, 1, __ATOMIC_RELAXED) <= 64)
+            nx2_log("[ipc] TIPC err %s (handle %x) hdr=%p (%x, %x) -> rc=%x, res=%x, from %s+%x\n",
+                    who, (u64)h, thdr, (u64)tw0, (u64)tw1, (u64)trc, (u64)tres, module, off);
+        r[0] = trc;
+#else
         r[0] = svcSendSyncRequest(h);
+#endif
         return;
     }
 #endif
@@ -566,7 +802,9 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
         u64 b, bs;
         const u8 *d = nx2_ipc_data(m, &b, &bs);
         const u32 reason = d + 36 <= m + 0x100 ? rd32(d + 32) : 0;
-        nx2_log("[applet] the SDK reports why the game ends (result %x): kept from the system\n", (u64)reason);
+        nx2_log("[applet] the SDK reports why the game ends (result %x, mod %u, desc %u): kept from the system\n",
+                (u64)reason, (u64)(reason & 0x1FF), (u64)((reason >> 9) & 0x1FFF));
+        game_callers_said(r);
         nx2_ipc_answer(m, 0, NULL, 0, 0);
         r[0] = 0;
         return;
@@ -608,19 +846,48 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
         m[0x18] = 2;  // CloneCurrentObject
         h = wants_out ? nx2_audio_master : nx2_audren_master;
     }
-    static u32 applet_said;
-    const int applet_watch = applet_sdk && h == applet_sdk && applet_said < 16;
+    // Virtualize the 1st appletOE/appletAE session onto libounce's proxy (consuming 0 kernel slots) so kernel
+    // appletOE slot #2 stays free as a real kernel handle for SDK 20 / nnCompat's 2nd appletOE session; any 3rd+
+    // session is also virtualized so MaxSessions (0x615) cannot occur.
+    if (!nx2_ownapplet && is_sm && cmd == 1 && starts(text, "applet") && applet_sdk_count < 16 &&
+        (applet_sdk_count == 0 || applet_real2 != 0)) {
+        Service *p = appletGetServiceSession_Proxy();
+        if (serviceIsActive(p) && p->object_id) {
+            const u32 fake = stood_handle();
+            session_set(fake, text, NULL, ~0u);
+            applet_named(fake);
+            nx2_log("[applet] virtualized \"%s\" -> %x, from %s+%x\n", text, (u64)fake, module, off);
+            nx2_sm_service_reply(m, fake, q != NULL);
+            r[0] = 0;
+            return;
+        }
+    }
+    static u32 applet_said, applet2_said;
+    const int on_applet = is_applet_sdk(h);
+    const int on_applet2 = applet_real2 && h == applet_real2;
+    const int applet_watch = on_applet && applet_said < 32;
+    const int applet2_watch = on_applet2 && applet2_said < 16;
     if (applet_watch) {
         applet_said++;
-        nx2_log("[applet] message %u to the applet session: type %u, command %d\n", (u64)applet_said, (u64)type, (s64)(s32)cmd);
+        nx2_log("[applet] message %u to the applet session (%x): type %u, command %d\n", (u64)applet_said, (u64)h, (u64)type, (s64)(s32)cmd);
         bytes_said("asked", m);
         callers_said();
     }
-    if (applet_sdk && h == applet_sdk && applet_ipc(m, &h, type, cmd)) {
-        if (log) nx2_log("[ipc] %s type %u command %d: answered here, from %s+%x\n", who, (u64)type, (s64)(s32)cmd, module, off);
-        if (applet_watch) bytes_said("answered here", m);
-        r[0] = 0;
-        return;
+    if (applet2_watch) {
+        applet2_said++;
+        nx2_log("[applet2] message %u to 2nd applet session (%x): type %u, command %d, from %s+%x\n",
+                (u64)applet2_said, (u64)h, (u64)type, (s64)(s32)cmd, module, off);
+        bytes_said("asked", m);
+        game_callers_said(r);
+    }
+    if (on_applet) {
+        const int ares = applet_ipc(m, &h, type, cmd);
+        if (ares) {
+            if (log) nx2_log("[ipc] %s type %u command %d: answered here, from %s+%x\n", who, (u64)type, (s64)(s32)cmd, module, off);
+            if (applet_watch) bytes_said("answered here", m);
+            r[0] = ares == 2 ? 0xF601 : 0;
+            return;
+        }
     }
 #endif
     const int bytes = bytes_wanted(who);
@@ -636,10 +903,10 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
     }
     if (bytes) bytes_said("the system answered", m);
 #ifdef __SWITCH2__
-    if (applet_watch) bytes_said("the system answered", m);
+    if (applet_watch || applet2_watch) bytes_said("the system answered", m);
     // (the system's message that the program is to close, 4: the user closed the game. A run that ends after it is not one that
     // ended badly; log.c)
-    if (applet_sdk && h == applet_sdk && applet_receive && !rc) {
+    if (on_applet && applet_receive && !rc) {
         const u8 *o = payload(m, "SFCO");
         if (o && !rd32(o + 8) && rd32(o + 16) == 4) {
             nx2_log("[applet] the system tells the game to close\n");
@@ -657,8 +924,14 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
         m[4] = 1, m[5] = 0;  // one word of data (the handle's descriptor is kept)
     }
 #endif
-    const u8 *a = payload(m, "SFCO");
+    const u8 *a = type < 16 ? payload(m, "SFCO") : NULL;
     u32 result = a ? rd32(a + 8) : 0, got = rc ? 0 : answer_handle(m);
+#if defined(NX2_LOADER) && defined(__SWITCH2__) && defined(NX2_NVDRV_BROKER)
+    if (is_sm && cmd == 1 && !rc && !got && nx2_sm_broker_retry(q ? result : short_result(m), forced, text)) {
+        got = nvdrv_from_broker(m, q != NULL);
+        if (got) result = 0;
+    }
+#endif
     if (is_sm && cmd == 1 && !rc && !got) {
         const u32 said = q ? result : short_result(m);
         if (said == 0x1015) {
@@ -679,10 +952,7 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
                         "does with that service won't work; the game itself goes on\n", text);
             }
             if (mine) {  // the answer sm: would have given, in the form the game's SDK asked in: a handle, and "done"
-                for (u32 k = 0; k < 0x100; k++) m[k] = 0;
-                put32(m + 8, 1u << 5), put32(m + 12, mine);
-                if (q) put32(m + 4, 0x80000000u | 8), put32(m + 16, 0x4F434653);
-                else put32(m + 4, 0x80000000u | 1);
+                nx2_sm_service_reply(m, mine, q != NULL);
                 result = 0, got = 0;  // (named above already: not to be named again as sm:'s own)
             } else {
                 for (u32 k = 0; k < 9; k++) refused_service[k] = text[k];
@@ -690,17 +960,38 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
                 // read "done" and a handle of 0 in it, and ended on the handle; seen on a console, 2026-11-25.)
                 for (u32 k = 0; k < 0x100; k++) m[k] = refusal[k];
             }
-        } else if (said && tipc)
+        } else if (said && tipc) {
             nx2_log("[ipc] sm: the service \"%s\" isn't given: result %x\n", text, (u64)said);
+#ifdef __SWITCH2__
+            if (!nx2_ownapplet && said == 0x615 && starts(text, "applet") && applet_sdk_count < 16) {
+                Service *p = appletGetServiceSession_Proxy();
+                if (serviceIsActive(p) && p->object_id) {
+                    const u32 fake = stood_handle();
+                    session_set(fake, text, NULL, ~0u);
+                    applet_named(fake);
+                    nx2_sm_service_reply(m, fake, q != NULL);
+                    result = 0;
+                }
+            }
+#endif
+        }
     }
 #ifdef __SWITCH2__
-    if (applet_sdk && (u32)r[0] == applet_sdk && !rc && !result) applet_answered(m, got);
+    if (on_applet && !rc && !result) applet_answered(m, got);
 #endif
     if (got && !result) {
         if (is_sm && cmd == 1) {
             session_set(got, text, NULL, ~0u);
 #ifdef __SWITCH2__
-            if (text[0] == 'a' && text[1] == 'p' && text[2] == 'p' && text[3] == 'l' && text[4] == 'e' && text[5] == 't') applet_named(got);
+            if (starts(text, "applet")) {
+                if (!nx2_ownapplet && applet_sdk_count >= 1 && !applet_real2) {
+                    applet_real2 = got;
+                    nx2_log("[applet] 2nd \"%s\" session (%x) uses real kernel slot #2, from %s+%x\n", text, (u64)got, module, off);
+                    game_callers_said(r);
+                } else {
+                    applet_named(got);
+                }
+            }
 #endif
         }
         else session_set(got, who, NULL, cmd);
@@ -718,6 +1009,9 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
 
 void nx2_vsync_tick(void);  // gl2.c (a Switch 2's)
 int nx2_svc(u64 *r, u32 n) {
+#if defined(NX2_LOADER) && defined(__SWITCH2__)
+    nx2_compat_lazy_seed_tp();
+#endif
 #ifdef __SWITCH2__
     if (n == 0x0b) nx2_vsync_tick();  // (SleepThread)
 #endif
@@ -808,12 +1102,50 @@ int nx2_svc(u64 *r, u32 n) {
         nx2_log("[svc] %2x %s (%x, %x, %x, %x) from %s+%x%s\n", (u64)n, name_of(n), r[0], r[1], r[2], r[3], module, off,
                 seen == 2 && !verbose ? " (its later uses aren't logged)" : "");
     }
-    if (n == 0x16) session_forget((u32)r[0]);  // CloseHandle
+    if (n == 0x16) {
+        session_forget((u32)r[0]);  // CloseHandle
+#ifdef __SWITCH2__
+        if (applet_real2 && (u32)r[0] == applet_real2) {
+            nx2_log("[applet] 2nd real applet session (%x) closed\n", r[0]);
+            applet_real2 = 0;
+        }
+#ifdef NX2_LOADER
+        const u32 ch = (u32)r[0];
+        if (ch && ch == gsv_main_h) gsv_main_h = 0;
+        if (ch && ch == gsv_worker_h) gsv_worker_h = 0;
+        for (u32 s = 0; ch && s < 64; s++) {
+            if (gsv_slot_events[s] == ch) {
+                gsv_slot_events[s] = 0;
+                __atomic_and_fetch(&gsv_slot_signaled, ~(1ull << s), __ATOMIC_ACQ_REL);
+            }
+        }
+#endif
+#endif
+    }
     // (a handle of the port's own, standing for a service the started-over title may not open: closed, reset, waited on here)
     if ((n == 0x16 || n == 0x17 || n == 0x12) && STOOD_HANDLE(r[0])) {
         r[0] = 0;
         return 1;
     }
+#if defined(NX2_LOADER) && defined(__SWITCH2__)
+    if (n == 0x18 && r[1] && r[2] >= 1 && r[2] <= 64 && __atomic_load_n(&gsv_slot_signaled, __ATOMIC_ACQUIRE)) {
+        const u32 *all = (const u32 *)r[1];
+        for (u32 k = 0; k < (u32)r[2]; k++) {
+            const u32 wh = all[k];
+            if (!wh) continue;
+            for (u32 s = 0; s < 64; s++) {
+                if (gsv_slot_events[s] == wh &&
+                    (__atomic_fetch_and(&gsv_slot_signaled, ~(1ull << s), __ATOMIC_ACQ_REL) & (1ull << s))) {
+                    static u32 w_said;
+                    if (__atomic_add_fetch(&w_said, 1, __ATOMIC_RELAXED) <= 16)
+                        nx2_log("[gsv] slot %u wait satisfied (ev=%x, idx=%u)\n", (u64)s, (u64)wh, (u64)k);
+                    r[0] = 0, r[1] = k;
+                    return 1;
+                }
+            }
+        }
+    }
+#endif
     if (n == 0x18 && r[1] && r[2] >= 1 && r[2] <= 64) {  // WaitSynchronization(out index, handles, count, timeout)
         const u32 *all = (const u32 *)r[1];
         u32 real[64], place[64], count = 0, mine = 0;
@@ -841,12 +1173,25 @@ int nx2_svc(u64 *r, u32 n) {
         // Memory in use (7, and 22 without the system's part): the host library has taken nearly all of it for its own heap, so a
         // game that sizes its heap by what is free (total - used) got 2 MB and its first large allocation failed (A game's nninitStartup; log, 2026-11-22). What's free, as the game is told, is the block set aside for its heap.
         const u32 type = (u32)r[1];
+        if ((type == 4 || type == 5) && live_base && live_host) {
+            u64 raw = 0;
+            const u32 rc = svcGetInfo(&raw, type, (Handle)r[2], r[3]);
+            r[0] = rc;
+            r[1] = rc ? 0 : nx2_guest_heap_region(raw, live_host, type);
+            nx2_log("[svc] GetInfo type %u: kernel %x (%p), guest %p\n", (u64)type, (u64)rc, raw, r[1]);
+            return 1;
+        }
 #ifdef NX2_GAME_MB
         // (A Switch 2 game's own: a game ends itself at its start unless the memory in use is less than its "Program"
         // heap, 250 MB in its HeapDef file, which is the program alone on its console; main+5c9f58, log, 2026-11-24. Here the host's
-        // share is in use as well. So the game is told of a console with its heap and a program of 128 MB, and nothing else.)
+        // share is in use as well. 128 MB remains the default; a loader game's smaller Program budget uses its modules alone.)
         if ((type == 6 || type == 7 || type == 21 || type == 22) && heap_max) {
-            r[0] = 0, r[1] = (128ull << 20) + (type == 6 || type == 21 ? heap_max : 0);
+#ifdef NX2_LOADER
+            const u64 program = nx2_compat_program_memory(nx2_game_program_memory, nx2_compat_active());
+#else
+            const u64 program = NX2_PROGRAM_MEMORY_DEFAULT;
+#endif
+            r[0] = 0, r[1] = nx2_reported_memory(heap_max, program, heap_now + phys_mapped, type);
             return 1;
         }
 #endif
@@ -894,7 +1239,11 @@ int nx2_svc(u64 *r, u32 n) {
             nx2_log("[svc] a thread is asked for: its function %s+%x, given %p, stack top %p" "\n", em, eo, r[2], r[3]);
         }
         Handle h = 0;
-        const u32 rc = svcCreateThread(&h, (ThreadFunc)r[1], (void *)r[2], (void *)r[3], (int)r[4], (int)r[5]);
+        u64 t_entry = r[1], t_arg = r[2];
+#if defined(NX2_LOADER) && defined(__SWITCH2__)
+        if (nx2_compat_active()) nx2_compat_wrap_thread(&t_entry, &t_arg);
+#endif
+        const u32 rc = svcCreateThread(&h, (ThreadFunc)t_entry, (void *)t_arg, (void *)r[3], (int)r[4], (int)r[5]);
         const u32 count = __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED);
         if (!rc && count <= sizeof nx2_threads / sizeof *nx2_threads) nx2_threads[count - 1] = h;  // (for the watcher, loader.c)
 #ifdef __SWITCH2__
@@ -945,10 +1294,21 @@ int nx2_svc(u64 *r, u32 n) {
         return 0;
     case 0x2C:
     case 0x2D: {  // MapPhysicalMemory, UnmapPhysicalMemory(address, size): done here, so that what the kernel says is seen
+        u64 used_before = 0;
+        if (n == 0x2D) svcGetInfo(&used_before, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
         const u32 rc = n == 0x2C ? svcMapPhysicalMemory((void *)r[0], r[1]) : svcUnmapPhysicalMemory((void *)r[0], r[1]);
-        static u64 mapped;
         static u32 said;
-        const u64 now = n == 0x2C ? __atomic_add_fetch(&mapped, rc ? 0 : r[1], __ATOMIC_RELAXED) : __atomic_sub_fetch(&mapped, rc ? 0 : r[1], __ATOMIC_RELAXED);
+        u64 now = 0;
+        if (n == 0x2C) {
+            now = __atomic_add_fetch(&phys_mapped, rc ? 0 : r[1], __ATOMIC_RELAXED);
+        } else {
+            u64 used_after = used_before;
+            if (!rc) svcGetInfo(&used_after, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+            const u64 freed = !rc && used_before > used_after ? used_before - used_after : 0;
+            u64 prev = __atomic_load_n(&phys_mapped, __ATOMIC_RELAXED);
+            while (!__atomic_compare_exchange_n(&phys_mapped, &prev, prev > freed ? prev - freed : 0, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+            now = prev > freed ? prev - freed : 0;
+        }
         const u32 k = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
         // (A refusal is said the first sixteen times and then at each power of two, not every time: a line's caller waits until
         // the card has the line, log.c, and a game that has taken all the memory there is and asks for more at every picture, sixty

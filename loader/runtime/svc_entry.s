@@ -242,3 +242,87 @@ nx2_host_call:
     ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp], #48
     ret
+
+    .section .text.nx2_compat_abort, "ax", %progbits
+    .balign 4
+    .global nx2_compat_abort_void_trampoline
+    .type nx2_compat_abort_void_trampoline, %function
+nx2_compat_abort_void_trampoline:
+    adrp x16, nx2_compat_1b6e40_lr
+    ldr  x16, [x16, :lo12:nx2_compat_1b6e40_lr]
+    cbz  x16, 1f
+    and  x17, x30, #0x7fffffffff
+    cmp  x17, x16
+    b.ne 1f
+    adrp x16, nx2_compat_4143028_slot
+    ldr  x16, [x16, :lo12:nx2_compat_4143028_slot]
+    cbz  x16, 2f
+    stp  x20, x19, [x16]
+2:  adrp x16, nx2_compat_1b6e2c_epilogue
+    ldr  x16, [x16, :lo12:nx2_compat_1b6e2c_epilogue]
+    br   x16
+1:  b    nx2_compat_abort_void_real
+
+    .section .text.nx2_nvn_trace, "ax", %progbits
+    .balign 4
+    .global nx2_nvn_trace_pool
+nx2_nvn_trace_pool:
+    .set n, 0
+    .rept 512
+    mov w17, #n
+    b nx2_nvn_trace_entry
+    .set n, n + 1
+    .endr
+nx2_nvn_trace_entry:
+    adrp x16, nx2_post_sync_budget
+    ldr  w16, [x16, :lo12:nx2_post_sync_budget]
+    cbnz w16, 8f
+    adrp x16, nx2_nvn_trace_seen
+    add  x16, x16, :lo12:nx2_nvn_trace_seen
+    ldrb w16, [x16, w17, uxtw]
+    cmp  w16, #4
+    b.hs 9f
+8:
+    sub  sp, sp, #288
+    stp  x0, x1, [sp, #0]
+    stp  x2, x3, [sp, #16]
+    stp  x4, x5, [sp, #32]
+    stp  x6, x7, [sp, #48]
+    stp  x8, x30, [sp, #64]
+    stp  x29, x18, [sp, #80]
+    stp  q0, q1, [sp, #96]
+    stp  q2, q3, [sp, #128]
+    stp  q4, q5, [sp, #160]
+    stp  q6, q7, [sp, #192]
+    stp  x9, x10, [sp, #224]
+    stp  x11, x12, [sp, #240]
+    stp  x13, x14, [sp, #256]
+    str  x15, [sp, #272]
+    ldp  x1, x2, [sp, #0]
+    ldp  x3, x4, [sp, #16]
+    mov  w0, w17
+    ldr  x5, [sp, #72]
+    OWN_STACK nx2_nvn_trace_called
+    mov  x16, x0
+    ldp  x0, x1, [sp, #0]
+    ldp  x2, x3, [sp, #16]
+    ldp  x4, x5, [sp, #32]
+    ldp  x6, x7, [sp, #48]
+    ldp  x8, x30, [sp, #64]
+    ldp  x29, x18, [sp, #80]
+    ldp  q0, q1, [sp, #96]
+    ldp  q2, q3, [sp, #128]
+    ldp  q4, q5, [sp, #160]
+    ldp  q6, q7, [sp, #192]
+    ldp  x9, x10, [sp, #224]
+    ldp  x11, x12, [sp, #240]
+    ldp  x13, x14, [sp, #256]
+    ldr  x15, [sp, #272]
+    add  sp, sp, #288
+    br   x16
+9:
+    adrp x16, nx2_nvn_trace_targets
+    add  x16, x16, :lo12:nx2_nvn_trace_targets
+    ldr  x16, [x16, w17, uxtw #3]
+    br   x16
+

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "nx2.h"
+#include "program_memory.h"
 
 // The host library's heap is the memory the homebrew loader hands over, nearly all a game may have. The game's own heap is taken off
 // its top before the C library has any of it: asked of malloc afterwards, a block of 2 GB or more was refused on a Switch with
@@ -45,7 +46,11 @@ void __libnx_initheap(void) {
     {
         // (128 MB, where it was 256: what the port takes of its own heap while a game runs is a few MB, and its table of a mods
         // folder's files; the other half is the game's now, which a game that maps memory as it runs was short of)
+#ifdef NX2_LOADER
+        u64 host = 64ull << 20;
+#else
         u64 host = 128ull << 20;
+#endif
         // (with the modules kept whole, whole.c, each one's image and bss are put together in the host's heap before the loader
         // service maps them: that much more is the host's. A game's seven are 190 MB, and with 256 MB in all the sixth had
         // none; log, 2026-11-25.)
@@ -131,7 +136,7 @@ void __libnx_initheap(void) {
 #ifdef NX2_LOADER
     // (The game loader's room is not the allocator's to give: a game's modules and its unpacked files are large pieces, which
     // the library's allocator serves badly. The top of the host's part, as much as the room is, is game.c's own to give out.)
-    if (loader_room && size > loader_room + (96ull << 20)) {
+    if (loader_room && size > loader_room + (48ull << 20)) {
         nx2_big_size = loader_room & ~0xFFFull;
         nx2_big_at = (u8 *)(((u64)addr + size - nx2_big_size) & ~0xFFFull);
         size = (u64)(nx2_big_at - addr);
@@ -201,6 +206,9 @@ int main(int argc, char **argv) {
 #else
     nx2_log_start();
 #endif
+#if defined(NX2_LOADER) && defined(__SWITCH2__) && defined(NX2_NVDRV_BROKER)
+    nx2_sm_broker_start();
+#endif
     u64 total = 0, used = 0;
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
@@ -256,8 +264,15 @@ int main(int argc, char **argv) {
 #else
             const u64 slack = 64ull << 20, apart = (u64)NX2_GAME_APART_MB << 20;
 #endif
-            u64 most = (u64)NX2_GAME_MB << 20;
-            if (heap_given + apart < most + slack) most = heap_given + apart > slack ? (heap_given + apart - slack) & ~0x1FFFFFull : 0;
+            u64 sysres = 0;
+            svcGetInfo(&sysres, 16, CUR_PROCESS_HANDLE, 0);
+            u64 most = nx2_live_heap_limit((u64)NX2_GAME_MB << 20, heap_given, apart, slack, sysres);
+#if defined(NX2_LOADER) && defined(__SWITCH2__)
+            if (nx2_compat_active() && nx2_compat_pool_trimmed()) {
+                const u64 compat_cap = heap_given > (400ull << 20) ? (heap_given - (400ull << 20)) & ~0x1FFFFFull : 0;
+                if (compat_cap && most > compat_cap) most = compat_cap;
+            }
+#endif
             {  // (<folder>/told: the game is told of this many MB, whatever there is. A try, for a game that sizes itself by it.)
                 FILE *t = fopen(NX2_F("told"), "rb");
                 if (t) {

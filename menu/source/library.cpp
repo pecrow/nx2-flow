@@ -261,6 +261,9 @@ int CountGames(const std::string& card_path) {
 }
 
 bool RemoveGame(const Game& game) {
+    if (IsFolder(game.path) && (Exists(game.path + "/exefs/main") || Exists(game.path + "/base/exefs/main"))) {
+        return false;
+    }
     bool ok = true;
     for (const Game::Part& part : game.parts) {
         ok = std::remove(OnCard(part.path).c_str()) == 0 && ok;
@@ -345,8 +348,14 @@ std::vector<Game> ScanGames(const std::string& games_folder) {
                 game.title = Flat(info.title);
                 game.publisher = Flat(info.publisher);
                 game.version = Flat(info.display_version);
+                if ((info.title_id >> 56) == 0x01) {
+                    game.note = info.extracted ? "Switch 1 (extracted)" : "Switch 1";
+                } else if (info.extracted) {
+                    game.note = "extracted";
+                }
                 if (info.updates != 0) {
-                    game.note = std::to_string(info.updates) + (info.updates == 1 ? " update" : " updates");
+                    game.note += (game.note.empty() ? "" : ", ") + std::to_string(info.updates) +
+                                 (info.updates == 1 ? " update" : " updates");
                 }
                 if (info.addons != 0) {
                     game.note += (game.note.empty() ? "" : ", ") + std::to_string(info.addons) +

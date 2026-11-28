@@ -37,7 +37,7 @@ void nx2_log_flush(void);
 extern char nx2_svc_entry[];
 
 #define PAGE 0x1000ull
-#define MERGE_MAX 16
+#define MERGE_MAX 20
 #define NOT_ASKED 0x36  // (SynchronizePreemptionState: left as the game has it; tools/relink.py says why)
 
 static struct {
@@ -174,12 +174,17 @@ static int rewrite(unsigned k, u64 text_at, u64 data_at, u64 thunks, const u32 *
 int nx2_merge_plan(const char *wish) {
     const unsigned n = nx2_module_count;
     int loads = 0, must[MERGE_MAX] = {0};
-    unsigned kept = 0, free_ones = 0;
+    unsigned kept = 0, free_ones = 0, ro_slots = 0;
     if (n > MERGE_MAX) return -1;
     for (unsigned k = 0; k < n; k++) {
+        if (!nx2_images[k].image) {
+            must[k] = 1;  // already mapped in-place by the OS: takes no ldr:ro slot and is never merged
+            continue;
+        }
+        ro_slots++;
         const char *name = nx2_modules[k].name;
         loads |= loads_modules(k);
-        must[k] = !strcmp(name, "main") || !strcmp(name, "sdk") || has_own_tls(k);
+        must[k] = !strcmp(name, "main") || !strcmp(name, "sdk") || !strcmp(name, "nnCompat") || !strcmp(name, "nnCompatThin") || !strcmp(name, "guestsdk") || has_own_tls(k);
         // (a module whose data doesn't begin at a page can't keep the low bits of its addresses: left whole)
         must[k] |= (nx2_modules[k].data_off & (PAGE - 1)) != 0;
         kept += must[k], free_ones += !must[k];
@@ -187,20 +192,20 @@ int nx2_merge_plan(const char *wish) {
     const int never = !strcmp(wish, "whole"), always = !strcmp(wish, "merge");
     // When the room is needed: the game's modules are more than seven, or it loads modules of its own as it runs (how many at a
     // time can't be known here: as a port is made, as few as can be are kept whole then).
-    const int needed = n > 7 || loads;
+    const int needed = ro_slots > 7 || loads;
     if (never || free_ones < 2 || !(needed || always)) {
-        if (n > 7) {
+        if (ro_slots > 7) {
             nx2_log("[game] the game has %u modules, and the loader service maps seven for a program besides its own%s: this game needs a port made for it\n",
-                    (u64)n, never ? " (game.cfg says to merge none)" : free_ones < 2 ? ", and none of them can be merged with another" : "");
+                    (u64)ro_slots, never ? " (game.cfg says to merge none)" : free_ones < 2 ? ", and none of them can be merged with another" : "");
             return -1;
         }
-        nx2_log("[game] %u modules, all kept whole%s; %u more can be loaded as the game runs\n", (u64)n, loads ? " (the game loads modules of its own as it runs)" : "",
-                (u64)(7 - n));
+        nx2_log("[game] %u modules, all kept whole%s; %u more can be loaded as the game runs\n", (u64)ro_slots, loads ? " (the game loads modules of its own as it runs)" : "",
+                (u64)(7 - ro_slots));
         return 0;
     }
     if (kept + 1 > 7) {
         nx2_log("[game] %u of the game's %u modules have to be whole, and the loader service maps seven besides the program's own: this game needs a port made for it\n",
-                (u64)kept, (u64)n);
+                (u64)kept, (u64)ro_slots);
         return -1;
     }
 

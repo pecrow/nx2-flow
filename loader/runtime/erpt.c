@@ -16,6 +16,105 @@
 // the list has, and its code, the first thing in a report, are read: nothing else of a report is copied anywhere.
 // 1: there is one, and `to` says which; 0: none; -1: the reports can't be asked.
 #ifdef __SWITCH2__
+static int erpt_icase_has(const char *s, const char *sub) {
+    for (; *s; s++) {
+        const char *a = s, *b = sub;
+        for (; *a && *b; a++, b++) {
+            char ca = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+            char cb = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+            if (ca != cb) break;
+        }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+static int erpt_want_key(const char *k) {
+    return !strcmp(k, "PC") || !strcmp(k, "LR") || !strcmp(k, "SP") || !strcmp(k, "FP") || !strcmp(k, "FAR") || !strcmp(k, "ESR") ||
+           erpt_icase_has(k, "fault") || erpt_icase_has(k, "exception") || erpt_icase_has(k, "stacktrace") ||
+           erpt_icase_has(k, "backtrace") || erpt_icase_has(k, "register") || erpt_icase_has(k, "programcounter");
+}
+
+static int mp_read_uint(const u8 *p, u32 rem, u64 *out, u32 *used) {
+    if (!rem) return 0;
+    const u8 b = p[0];
+    if (b <= 0x7F) { *out = b, *used = 1; return 1; }
+    if (b >= 0xE0) { *out = (u64)(s64)(s8)b, *used = 1; return 1; }
+    if ((b == 0xCC || b == 0xD0) && rem >= 2) { *out = p[1], *used = 2; return 1; }
+    if ((b == 0xCD || b == 0xD1) && rem >= 3) { *out = ((u64)p[1] << 8) | p[2], *used = 3; return 1; }
+    if ((b == 0xCE || b == 0xD2) && rem >= 5) {
+        *out = ((u64)p[1] << 24) | ((u64)p[2] << 16) | ((u64)p[3] << 8) | p[4], *used = 5;
+        return 1;
+    }
+    if ((b == 0xCF || b == 0xD3) && rem >= 9) {
+        u64 v = 0;
+        for (int i = 1; i <= 8; i++) v = (v << 8) | p[i];
+        *out = v, *used = 9;
+        return 1;
+    }
+    return 0;
+}
+
+static void erpt_append_fields(const u8 *buf, u32 got, char *to, size_t size) {
+    size_t pos = strlen(to);
+    for (u32 at = 0; at + 4 < got && pos + 48 < size;) {
+        u32 klen = 0, khdr = 0;
+        if ((buf[at] & 0xE0) == 0xA0) klen = buf[at] & 0x1F, khdr = 1;
+        else if (buf[at] == 0xD9 && at + 2 < got) klen = buf[at + 1], khdr = 2;
+        if (klen < 2 || klen > 40 || at + khdr + klen >= got) { at++; continue; }
+        int ascii = 1;
+        char key[44];
+        for (u32 i = 0; i < klen; i++) {
+            const u8 c = buf[at + khdr + i];
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) { ascii = 0; break; }
+            key[i] = (char)c;
+        }
+        key[klen] = 0;
+        if (!ascii || !erpt_want_key(key)) { at++; continue; }
+        const u32 vo = at + khdr + klen;
+        const u8 *vp = buf + vo;
+        const u32 rem = got - vo;
+        u64 v = 0;
+        u32 used = 0;
+        if (mp_read_uint(vp, rem, &v, &used)) {
+            pos += (size_t)snprintf(to + pos, size - pos, "; %s=0x%llx", key, (unsigned long long)v);
+            at = vo + used;
+            continue;
+        }
+        if (((vp[0] & 0xF0) == 0x90 || (vp[0] == 0xDC && rem >= 3))) {
+            const u32 cnt = (vp[0] & 0xF0) == 0x90 ? (vp[0] & 0x0Fu) : (((u32)vp[1] << 8) | vp[2]);
+            u32 cur = (vp[0] & 0xF0) == 0x90 ? 1 : 3;
+            pos += (size_t)snprintf(to + pos, size - pos, "; %s=[", key);
+            for (u32 i = 0; i < cnt && i < 12 && cur < rem && pos + 24 < size; i++) {
+                u64 iv = 0;
+                u32 iu = 0;
+                if (!mp_read_uint(vp + cur, rem - cur, &iv, &iu)) break;
+                pos += (size_t)snprintf(to + pos, size - pos, "%s0x%llx", i ? "," : "", (unsigned long long)iv);
+                cur += iu;
+            }
+            if (pos + 2 < size) to[pos++] = ']', to[pos] = 0;
+            at = vo + cur;
+            continue;
+        }
+        if ((vp[0] == 0xC4 && rem >= 2) || (vp[0] == 0xC5 && rem >= 3)) {
+            const u32 blen = vp[0] == 0xC4 ? vp[1] : (((u32)vp[1] << 8) | vp[2]);
+            const u32 bhdr = vp[0] == 0xC4 ? 2 : 3;
+            if (bhdr + blen <= rem && blen >= 8) {
+                pos += (size_t)snprintf(to + pos, size - pos, "; %s=bin(%u)[", key, blen);
+                for (u32 off = 0; off + 8 <= blen && off < 96 && pos + 24 < size; off += 8) {
+                    u64 w = 0;
+                    memcpy(&w, vp + bhdr + off, 8);
+                    pos += (size_t)snprintf(to + pos, size - pos, "%s0x%llx", off ? "," : "", (unsigned long long)w);
+                }
+                if (pos + 2 < size) to[pos++] = ']', to[pos] = 0;
+                at = vo + bhdr + blen;
+                continue;
+            }
+        }
+        at = vo;
+    }
+}
+
 int nx2_erpt_last(char *to, size_t size, s64 from, s64 to_time) {
     Service r, mgr;
     int found = -1;
@@ -41,7 +140,7 @@ int nx2_erpt_last(char *to, size_t size, s64 from, s64 to_time) {
                 u8 id[20];
             } in;
             memcpy(in.id, list + 8 + k * 0x70 + 4, 20);
-            static u8 head[0x400];
+            static u8 head[0x8000];
             u32 got = 0;
             if (R_SUCCEEDED(serviceDispatchIn(&rep, 0, in)) &&
                 R_SUCCEEDED(serviceDispatchOut(&rep, 1, got, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{head, sizeof head}}))) {
@@ -50,12 +149,17 @@ int nx2_erpt_last(char *to, size_t size, s64 from, s64 to_time) {
                     const u32 len = head[at + 9] & 31;
                     char code[32] = {0};
                     memcpy(code, head + at + 10, len < 31 ? len : 31);
-                    if (strncmp(code, "2168-", 5)) break;
+                    if (strncmp(code, "2168-", 5) && strncmp(code, "2162-", 5) && strncmp(code, "2128-", 5) && strncmp(code, "2001-", 5))
+                        break;
                     const char *what = !strcmp(code, "2168-0000") ? "an instruction the processor doesn't know" : !strcmp(code, "2168-0001") ? "a jump to a place with no code (instruction abort)"
                                      : !strcmp(code, "2168-0002") ? "memory read or written where there is none (data abort)" : !strcmp(code, "2168-0003") ? "a misaligned access"
                                      : !strcmp(code, "2168-0006") ? "the program ended itself (a break)" : !strcmp(code, "2168-0008") ? "a system call the kernel didn't allow"
-                                     : "a fault";
+                                     : !strncmp(code, "2162-", 5) ? "an abort reported to err (svcBreak / R_ABORT_UNLESS)"
+                                     : !strncmp(code, "2128-", 5) ? "an applet manager error"
+                                     : !strncmp(code, "2001-", 5) ? "a kernel error"
+                                     : "a system error or fault";
                     snprintf(to, size, "error %s: %s", code, what);
+                    erpt_append_fields(head, got, to, size);
                     found = 1;
                     break;
                 }

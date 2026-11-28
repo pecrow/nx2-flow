@@ -34,6 +34,7 @@ struct Info {
     std::string display_version;   // Of the newest update, or the game's.
     std::vector<std::uint8_t> icon; // A JPEG; empty when there is none.
     bool container{};              // It begins as a container does (whatever else is wrong with it).
+    bool extracted{};              // An extracted game directory (exefs/ + romfs/).
 };
 
 /// One of the files a container is in. A whole container is one part.

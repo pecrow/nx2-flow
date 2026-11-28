@@ -36,6 +36,28 @@ const char *nx2_home(void);            // "/nx2-flow/<title id>", as the file sy
 const char *nx2_file(const char *name);  // "sdmc:/nx2-flow/<title id>/<name>": good until eight more have been asked for
 #define NX2_F(name) nx2_file(name)
 extern u32 nx2_game_mb, nx2_game_room_mb, nx2_game_apart_mb, nx2_game_remote_mb, nx2_game_sysres_kb;
+extern u64 nx2_game_program_memory;
+#ifdef __SWITCH2__
+struct Nx2Module_s;
+int nx2_compat_attach(unsigned *count, unsigned max_modules);
+int nx2_compat_active(void);
+int nx2_compat_is_guest(const struct Nx2Module_s *m);
+int nx2_compat_is_thin(const struct Nx2Module_s *m);
+void *nx2_compat_std_alloc_symbol(const char *name);
+void *nx2_compat_sdk_symbol(const char *name);
+int nx2_compat_vi_force_sdk(void);
+void nx2_compat_main_inits(void (***out_arr)(void), u64 *out_count);
+int nx2_compat_wrap_thread(u64 *inout_entry, u64 *inout_arg);
+void nx2_compat_ensure_main_tls(void);
+void nx2_compat_lazy_seed_tp(void);
+u32 nx2_compat_tipc77_reply_words(void);
+int nx2_compat_pool_trimmed(void);
+#endif
+#if defined(__SWITCH2__) && defined(NX2_NVDRV_BROKER)
+extern u32 nx2_sm_broker;
+void nx2_sm_broker_start(void);
+void nx2_sm_broker_close(void);
+#endif
 int nx2_game_open(const char *nup_path);  // 0: the game's NUP file was read and its modules are in memory
 extern u8 *nx2_big_at;                    // the stretch of the program's memory kept for the loader's large pieces (game.c)
 extern u64 nx2_big_size;
@@ -59,7 +81,7 @@ u32 nx2_game_aoc_read(u32 which, u64 offset, u8 *to, u64 size, u64 *got);
 
 // One module of the game. Addresses are the module's own (0 = its first byte of code) unless they are pointers. Code and read-only
 // data are at text, as they were; data and bss, which followed them at data_off, are at data.
-typedef struct {
+typedef struct Nx2Module_s {
     const char *name;
     u8 *text, *data;
     u64 data_off, end;  // where the data began, and where the bss ends (page rounded)
@@ -107,6 +129,7 @@ void nx2_crash_now(const char *why);  // the same, written before it returns (a 
 void nx2_closing(void);           // the user is closing the game: not a run that ended badly
 void nx2_log_end(void);           // the program returns to where it was started from
 void nx2_heap_live(u64 base, u64 host, u64 most);  // (a Switch 2 game's: no block; the kernel's heap grows after the host's part)
+void nx2_live_heap_state(u64 *out_base, u64 *out_size);
 
 // gl2.c (Switch 2): the game's imports that go to the host's OpenGL, or nowhere, in place of the SDK's graphics driver
 void *nx2_override(const char *name);  // what an import of this name is bound to, or null: the modules' own

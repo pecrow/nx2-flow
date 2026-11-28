@@ -173,10 +173,226 @@ void FromNacp(const std::vector<u8>& nacp, std::string& title, std::string& publ
     }
 }
 
+bool StatFile(const std::string& p, u64* out_size = nullptr) {
+    struct stat st;
+    if (stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    if (out_size) {
+        *out_size = static_cast<u64>(st.st_size);
+    }
+    return true;
+}
+
+bool StatDir(const std::string& p) {
+    struct stat st;
+    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool ReadWhole(const std::string& p, std::vector<u8>& out, std::size_t max_bytes = 2u << 20) {
+    u64 sz = 0;
+    if (!StatFile(p, &sz) || sz == 0 || sz > max_bytes) {
+        return false;
+    }
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) {
+        return false;
+    }
+    out.resize(static_cast<std::size_t>(sz));
+    const bool ok = std::fread(out.data(), 1, out.size(), f) == out.size();
+    std::fclose(f);
+    if (!ok) {
+        out.clear();
+    }
+    return ok;
+}
+
+u64 SumDirFilesShallow(const std::string& folder, int depth) {
+    u64 total = 0;
+    DIR* d = opendir(folder.c_str());
+    if (!d) {
+        return 0;
+    }
+    while (const dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        const std::string full = folder + "/" + e->d_name;
+        struct stat st;
+        if (stat(full.c_str(), &st) != 0) {
+            continue;
+        }
+        if (S_ISREG(st.st_mode)) {
+            total += static_cast<u64>(st.st_size);
+        } else if (S_ISDIR(st.st_mode) && depth > 0) {
+            total += SumDirFilesShallow(full, depth - 1);
+        }
+    }
+    closedir(d);
+    return total;
+}
+
+u64 ParseTid16(const std::string& s) {
+    for (std::size_t i = 0; i + 16 <= s.size(); ++i) {
+        u64 v = 0;
+        std::size_t k = 0;
+        for (; k < 16; ++k) {
+            const char c = s[i + k];
+            const int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+            if (d < 0) {
+                break;
+            }
+            v = (v << 4) | static_cast<u64>(d);
+        }
+        if (k == 16 && ((v >> 56) == 0x01 || (v >> 56) == 0x04)) {
+            return v;
+        }
+    }
+    return 0;
+}
+
+bool CheckExtractedFolder(const std::string& folder, std::string& marker_out, u64& size_out) {
+    std::string exefs = folder + "/exefs";
+    if (!StatFile(exefs + "/main")) {
+        exefs = folder + "/base/exefs";
+        if (!StatFile(exefs + "/main")) {
+            return false;
+        }
+    }
+    marker_out = StatFile(exefs + "/main.npdm") ? (exefs + "/main.npdm") : (exefs + "/main");
+    size_out = SumDirFilesShallow(exefs, 0) + SumDirFilesShallow(folder + "/romfs", 1);
+    return true;
+}
+
+bool FolderFromExtractedPart(const std::string& part_path, std::string& folder_out, std::string& exefs_out) {
+    if (StatDir(part_path)) {
+        std::string dummy;
+        u64 sz = 0;
+        if (!CheckExtractedFolder(part_path, dummy, sz)) {
+            return false;
+        }
+        folder_out = part_path;
+        exefs_out = StatFile(part_path + "/exefs/main") ? (part_path + "/exefs") : (part_path + "/base/exefs");
+        return true;
+    }
+    for (const char* suffix : {"/base/exefs/main.npdm", "/base/exefs/main", "/exefs/main.npdm", "/exefs/main"}) {
+        const std::size_t slen = std::strlen(suffix);
+        if (part_path.size() > slen && part_path.compare(part_path.size() - slen, slen, suffix) == 0) {
+            folder_out = part_path.substr(0, part_path.size() - slen);
+            const std::size_t slash = part_path.rfind('/');
+            exefs_out = part_path.substr(0, slash);
+            return StatFile(exefs_out + "/main");
+        }
+    }
+    return false;
+}
+
+bool ReadExtracted(const std::string& folder, const std::string& base_exefs, Info& out, std::string& error) {
+    out = Info{};
+    out.container = true;
+    out.extracted = true;
+    out.packages = 1;
+
+    std::string code_exefs = base_exefs;
+    if (DIR* ud = opendir((folder + "/updates").c_str())) {
+        std::string best_upd;
+        while (const dirent* e = readdir(ud)) {
+            if (e->d_name[0] == '.') continue;
+            const std::string sub = folder + "/updates/" + e->d_name;
+            if (StatDir(sub)) {
+                ++out.updates;
+                if (StatFile(sub + "/exefs/main") && e->d_name > best_upd) {
+                    best_upd = e->d_name;
+                    code_exefs = sub + "/exefs";
+                }
+            }
+        }
+        closedir(ud);
+    }
+
+    std::vector<u8> npdm;
+    if (ReadWhole(code_exefs + "/main.npdm", npdm) && npdm.size() >= 0x80 && std::memcmp(npdm.data(), "META", 4) == 0) {
+        const u32 aci0 = Rd32(npdm.data() + 0x70);
+        if (static_cast<std::size_t>(aci0) + 0x18 <= npdm.size() && std::memcmp(npdm.data() + aci0, "ACI0", 4) == 0) {
+            out.title_id = Rd64(npdm.data() + aci0 + 0x10) & ~0xFFFull;
+        }
+    }
+
+    std::vector<u8> nacp;
+    for (const std::string& p : {folder + "/control/control.nacp", folder + "/control.nacp", folder + "/base/control/control.nacp"}) {
+        if (ReadWhole(p, nacp)) {
+            FromNacp(nacp, out.title, out.publisher, out.display_version);
+            break;
+        }
+    }
+
+    if (std::FILE* inf = std::fopen((folder + "/info.txt").c_str(), "rb")) {
+        char line[512];
+        while (std::fgets(line, sizeof line, inf)) {
+            std::string s = line;
+            while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+            if (out.title_id == 0 && s.rfind("Title ID:", 0) == 0) out.title_id = ParseTid16(s.substr(9));
+            else if (out.title.empty() && s.rfind("Name:", 0) == 0) {
+                std::size_t a = 5;
+                while (a < s.size() && s[a] == ' ') ++a;
+                out.title = s.substr(a);
+            } else if (out.display_version.empty() && s.rfind("Version:", 0) == 0) {
+                std::size_t a = 8;
+                while (a < s.size() && s[a] == ' ') ++a;
+                out.display_version = s.substr(a);
+            }
+        }
+        std::fclose(inf);
+    }
+
+    if (out.title_id == 0) {
+        out.title_id = ParseTid16(folder);
+    }
+    if (out.title_id == 0) {
+        error = "extracted folder has no Title ID in main.npdm or info.txt";
+        return false;
+    }
+
+    for (const std::string& ic : {folder + "/control/icon_AmericanEnglish.dat", folder + "/icon.jpg", folder + "/control/icon.jpg"}) {
+        std::vector<u8> bytes;
+        if (ReadWhole(ic, bytes) && bytes.size() > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+            out.icon = std::move(bytes);
+            break;
+        }
+    }
+    if (out.icon.empty()) {
+        if (DIR* cd = opendir((folder + "/control").c_str())) {
+            while (const dirent* e = readdir(cd)) {
+                if (std::strncmp(e->d_name, "icon_", 5) != 0) continue;
+                std::vector<u8> bytes;
+                if (ReadWhole(folder + "/control/" + e->d_name, bytes) && bytes.size() > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+                    out.icon = std::move(bytes);
+                    break;
+                }
+            }
+            closedir(cd);
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int Entry(const std::string& dir, const std::string& name, bool is_folder, Found& out) {
     out = Found{};
+    if (is_folder) {
+        const std::string full = dir + (dir.empty() || dir.back() == '/' ? "" : "/") + name;
+        std::string marker;
+        u64 approx = 0;
+        if (CheckExtractedFolder(full, marker, approx)) {
+            out.parts.push_back({marker, approx});
+            out.size = approx;
+            out.given = full;
+            out.name = name;
+            out.called_nup = true;
+            return 1;
+        }
+    }
     std::lock_guard lock{g_parts_mutex};
     const int n = nup_parts_entry(dir.c_str(), name.c_str(), is_folder ? 1 : 0, g_parts, NUP_PARTS_MAX);
     if (n <= 0) {
@@ -219,6 +435,12 @@ bool Read(const std::string& path, Info& out, std::string& error) {
 }
 
 bool Read(const std::vector<Part>& parts, Info& out, std::string& error) {
+    if (parts.size() == 1) {
+        std::string ext_folder, ext_exefs;
+        if (FolderFromExtractedPart(parts[0].path, ext_folder, ext_exefs)) {
+            return ReadExtracted(ext_folder, ext_exefs, out, error);
+        }
+    }
     out = Info{};
     Bytes f{parts};
     if (!f.Open()) {
